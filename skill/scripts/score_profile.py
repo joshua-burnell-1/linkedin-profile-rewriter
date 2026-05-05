@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import json
 import re
-from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 
@@ -29,16 +28,26 @@ DEFAULT_BANNED_PHRASES: list[str] = [
     "at the end of the day",
 ]
 
-AI_PATTERNS: list[re.Pattern[str]] = [
-    re.compile(r"(?:^|[.!?]\s+)(Passionate|Driven by)\b", re.IGNORECASE),
-    re.compile(
-        r"\b\w+(?:tion|ment|ence|ance|ity)s?\s*,\s*"
-        r"\w+(?:tion|ment|ence|ance|ity)s?\s*,?\s*and\s+"
-        r"\w+(?:tion|ment|ence|ance|ity)s?\b",
-        re.IGNORECASE,
+# Each AI pattern is (name, compiled regex). Name is what surfaces in find_ai_patterns().
+AI_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    (
+        "passionate_or_driven_by_opener",
+        re.compile(r"(?:^|[.!?]\s+)(Passionate|Driven by)\b", re.IGNORECASE),
     ),
-    re.compile(r"\bwith a passion for\b", re.IGNORECASE),
-    re.compile(r"it'?s not just about .+?,?\s*it'?s about", re.IGNORECASE),
+    (
+        "tricolon_of_abstract_nouns",
+        re.compile(
+            r"\b\w+(?:tion|ment|ence|ance|ity)s?\s*,\s*"
+            r"\w+(?:tion|ment|ence|ance|ity)s?\s*,?\s*and\s+"
+            r"\w+(?:tion|ment|ence|ance|ity)s?\b",
+            re.IGNORECASE,
+        ),
+    ),
+    ("with_a_passion_for", re.compile(r"\bwith a passion for\b", re.IGNORECASE)),
+    (
+        "not_just_about_its_about",
+        re.compile(r"it'?s not just about .+?,?\s*it'?s about", re.IGNORECASE),
+    ),
 ]
 
 BANNED_DEDUCTION = 2
@@ -47,82 +56,88 @@ STUFFING_THRESHOLD = 3
 STUFFING_DEDUCTION = 3
 
 
-@dataclass
-class Finding:
-    kind: str
-    detail: str
-    deduction: int
+def _line_number_for_offset(text: str, offset: int) -> int:
+    # 1-indexed line number containing the character at `offset`.
+    return text.count("\n", 0, offset) + 1
 
 
-@dataclass
-class AntiBuzzwordResult:
-    score: int
-    findings: list[Finding] = field(default_factory=list)
+def find_banned_phrases(
+    text: str,
+    banned_phrases: list[str] | None = None,
+) -> list[tuple[str, int]]:
+    """Return (phrase, line_number) for every banned-phrase hit in `text`.
+
+    Match is case-insensitive with word boundaries. Hits are returned in
+    document order. The same phrase appearing N times produces N entries.
+    """
+    if banned_phrases is None:
+        banned_phrases = DEFAULT_BANNED_PHRASES
+
+    hits: list[tuple[str, int]] = []
+    for phrase in banned_phrases:
+        pattern = re.compile(r"\b" + re.escape(phrase) + r"\b", re.IGNORECASE)
+        for match in pattern.finditer(text):
+            hits.append((phrase, _line_number_for_offset(text, match.start())))
+
+    hits.sort(key=lambda h: h[1])
+    return hits
 
 
-@dataclass
-class KeywordMatchResult:
-    score: int
-    coverage_pct: float
-    matched: list[str]
-    missed: list[str]
-    stuffed: list[str]
+def find_ai_patterns(text: str) -> list[tuple[str, int]]:
+    """Return (pattern_name, line_number) for every AI-pattern hit in `text`.
+
+    Hits are returned in document order.
+    """
+    hits: list[tuple[str, int]] = []
+    for name, pattern in AI_PATTERNS:
+        for match in pattern.finditer(text):
+            hits.append((name, _line_number_for_offset(text, match.start())))
+
+    hits.sort(key=lambda h: h[1])
+    return hits
 
 
 def score_anti_buzzword(
     text: str,
     banned_phrases: list[str] | None = None,
-) -> AntiBuzzwordResult:
-    if banned_phrases is None:
-        banned_phrases = DEFAULT_BANNED_PHRASES
+) -> int:
+    """Score the Anti-buzzword rubric dimension.
 
-    score = 20
-    findings: list[Finding] = []
+    Math (per skill/reference/style-guardrails.md):
+        score = 20
+        score -= 2 * (banned phrase hits)
+        score -= 3 * (AI pattern hits)
+        score = max(0, score)
+    """
+    banned_hits = find_banned_phrases(text, banned_phrases)
+    ai_hits = find_ai_patterns(text)
+    score = 20 - BANNED_DEDUCTION * len(banned_hits) - AI_PATTERN_DEDUCTION * len(ai_hits)
+    return max(0, score)
+
+
+def score_keyword_match(text: str, keywords: list[str]) -> int:
+    """Score the Keyword-match rubric dimension.
+
+    Coverage tiers: 80%+ -> 20, 60%+ -> 15, 40%+ -> 10, 20%+ -> 5, else 0.
+    Each keyword appearing more than STUFFING_THRESHOLD times costs
+    STUFFING_DEDUCTION. Score is floored at 0.
+    """
+    if not keywords:
+        return 0
+
+    matched = 0
+    stuffed = 0
     text_lower = text.lower()
 
-    for phrase in banned_phrases:
-        pattern = re.compile(r"\b" + re.escape(phrase.lower()) + r"\b")
-        hits = pattern.findall(text_lower)
-        for _ in hits:
-            findings.append(Finding(kind="banned_phrase", detail=phrase, deduction=BANNED_DEDUCTION))
-            score -= BANNED_DEDUCTION
-
-    for pattern in AI_PATTERNS:
-        for match in pattern.finditer(text):
-            findings.append(
-                Finding(
-                    kind="ai_pattern",
-                    detail=match.group(0).strip(),
-                    deduction=AI_PATTERN_DEDUCTION,
-                )
-            )
-            score -= AI_PATTERN_DEDUCTION
-
-    return AntiBuzzwordResult(score=max(0, score), findings=findings)
-
-
-def score_keyword_match(text: str, jd_keywords: list[str]) -> KeywordMatchResult:
-    if not jd_keywords:
-        return KeywordMatchResult(
-            score=0, coverage_pct=0.0, matched=[], missed=[], stuffed=[]
-        )
-
-    text_lower = text.lower()
-    matched: list[str] = []
-    missed: list[str] = []
-    stuffed: list[str] = []
-
-    for keyword in jd_keywords:
+    for keyword in keywords:
         pattern = re.compile(r"\b" + re.escape(keyword.lower()) + r"\b")
         count = len(pattern.findall(text_lower))
         if count > 0:
-            matched.append(keyword)
+            matched += 1
             if count > STUFFING_THRESHOLD:
-                stuffed.append(keyword)
-        else:
-            missed.append(keyword)
+                stuffed += 1
 
-    coverage_pct = (len(matched) / len(jd_keywords)) * 100
+    coverage_pct = (matched / len(keywords)) * 100
 
     if coverage_pct >= 80:
         score = 20
@@ -135,41 +150,8 @@ def score_keyword_match(text: str, jd_keywords: list[str]) -> KeywordMatchResult
     else:
         score = 0
 
-    score -= STUFFING_DEDUCTION * len(stuffed)
-    score = max(0, score)
-
-    return KeywordMatchResult(
-        score=score,
-        coverage_pct=round(coverage_pct, 1),
-        matched=matched,
-        missed=missed,
-        stuffed=stuffed,
-    )
-
-
-def score(
-    profile_text: str,
-    jd_keywords: list[str],
-    banned_phrases: list[str] | None = None,
-) -> dict:
-    if not profile_text.strip():
-        empty_kw = KeywordMatchResult(
-            score=0, coverage_pct=0.0, matched=[], missed=list(jd_keywords), stuffed=[]
-        )
-        return {
-            "warning": "Empty profile",
-            "anti_buzzword": asdict(AntiBuzzwordResult(score=20)),
-            "keyword_match": asdict(empty_kw),
-            "deterministic_subtotal": 20,
-        }
-
-    ab = score_anti_buzzword(profile_text, banned_phrases)
-    km = score_keyword_match(profile_text, jd_keywords)
-    return {
-        "anti_buzzword": asdict(ab),
-        "keyword_match": asdict(km),
-        "deterministic_subtotal": ab.score + km.score,
-    }
+    score -= STUFFING_DEDUCTION * stuffed
+    return max(0, score)
 
 
 def _read_lines(path: Path) -> list[str]:
@@ -189,7 +171,18 @@ def main() -> None:
     jd_keywords = _read_lines(args.keywords)
     banned_phrases = _read_lines(args.banned) if args.banned else None
 
-    result = score(profile_text, jd_keywords, banned_phrases)
+    anti_buzz = score_anti_buzzword(profile_text, banned_phrases)
+    kw_match = score_keyword_match(profile_text, jd_keywords)
+    banned_hits = find_banned_phrases(profile_text, banned_phrases)
+    ai_hits = find_ai_patterns(profile_text)
+
+    result = {
+        "anti_buzzword": anti_buzz,
+        "keyword_match": kw_match,
+        "deterministic_subtotal": anti_buzz + kw_match,
+        "banned_phrase_hits": [{"phrase": p, "line": ln} for p, ln in banned_hits],
+        "ai_pattern_hits": [{"pattern": p, "line": ln} for p, ln in ai_hits],
+    }
     print(json.dumps(result, indent=2))
 
 

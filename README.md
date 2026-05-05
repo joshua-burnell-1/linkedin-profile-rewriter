@@ -3,7 +3,26 @@
 
 # linkedin-profile-rewriter
 
+![tests](https://github.com/joshua-burnell-1/linkedin-profile-rewriter/actions/workflows/tests.yml/badge.svg)
+
 A Claude skill that rewrites a LinkedIn profile against a target job description, grounded in real competitor profile patterns and refined against a five-dimension rubric until it hits the quality bar — without sanding off the user's voice.
+
+## Try it
+
+Run the deterministic scorer on the sample profiles, no LLM required:
+
+```bash
+pip install pytest
+pytest tests/ -v
+
+python scripts/demo.py --profile examples/before.md
+python scripts/demo.py --profile examples/after.md
+python scripts/demo.py --compare examples/before.md examples/after.md --jd examples/jd.md
+```
+
+`before.md` is stuffed with banned phrases on purpose and scores 0/20 on
+Anti-buzzword; `after.md` scores 20/20. The compare view shows the delta
+and which buzzwords got removed.
 
 ## What it does
 
